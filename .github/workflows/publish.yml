@@ -1,0 +1,76 @@
+name: Build and publish APT repository
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install reprepro and gnupg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y reprepro gnupg
+
+      - name: Import GPG signing key
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+        run: |
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+
+      - name: Cache passphrase in gpg-agent
+        env:
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          KEYID=$(gpg --list-secret-keys --with-colons | awk -F: '/^sec:/ {print $5; exit}')
+          echo "test" > /tmp/test.txt
+          echo "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback \
+            --passphrase-fd 0 --local-user "$KEYID" \
+            --sign -o /tmp/test.txt.sig /tmp/test.txt
+
+      - name: Build repository with reprepro
+        run: |
+          shopt -s nullglob
+          debs=(incoming/*.deb)
+          if [ ${#debs[@]} -eq 0 ]; then
+            echo "Aucun .deb dans incoming/, publication d'un dépôt vide."
+            reprepro export stable
+          else
+            for deb in "${debs[@]}"; do
+              reprepro includedeb stable "$deb"
+            done
+          fi
+
+      - name: Export public key and assemble site
+        run: |
+          mkdir -p _site
+          cp -r dists _site/dists
+          cp -r pool _site/pool 2>/dev/null || mkdir -p _site/pool
+          gpg --export --armor \
+            76635263+f4fez@users.noreply.github.com > _site/pubkey.gpg
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

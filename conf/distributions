@@ -1,0 +1,7 @@
+Origin: f4fez APT Repo
+Label: f4fez APT Repo
+Codename: stable
+Architectures: amd64 arm64
+Components: main
+Description: Debian/Ubuntu package repository for f4fez
+SignWith: D68497C46BD339F9E21370F162D86CF2BB91C73C

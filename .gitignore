@@ -1,0 +1,14 @@
+# Artefacts générés par reprepro (reconstruits en CI, jamais committés)
+/db/
+/dists/
+/pool/
+/lists/
+/logs/
+
+# Matériel de clé GPG : ne doit jamais être commité
+*.asc
+*.gpg
+*.key
+.keymat/
+
+.DS_Store
