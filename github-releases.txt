@@ -1,0 +1,3 @@
+# Dépôts GitHub dont les releases alimentent le dépôt APT, un par ligne (owner/repo).
+# Le workflow télécharge les .deb de toutes leurs releases publiées (ni brouillon, ni préversion).
+Ham-QSP/qsp-agent

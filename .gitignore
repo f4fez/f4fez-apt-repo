@@ -1,4 +1,6 @@
-# Artefacts générés par reprepro (reconstruits en CI, jamais committés)
+# Artefacts générés en CI (jamais committés)
+/releases/
+/_site/
 /db/
 /dists/
 /pool/

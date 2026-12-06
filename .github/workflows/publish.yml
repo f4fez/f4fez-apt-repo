@@ -4,11 +4,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch: {}
+  # Sent by the release workflow of a repository listed in github-releases.txt.
+  repository_dispatch:
+    types: [package-released]
+  # Safety net when a dispatch is missed.
+  schedule:
+    - cron: '17 4 * * *'
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 concurrency:
   group: pages
@@ -17,17 +21,14 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install reprepro and gnupg
+      - name: Install apt-ftparchive and gnupg
         run: |
           sudo apt-get update
-          sudo apt-get install -y reprepro gnupg
+          sudo apt-get install -y apt-utils gnupg
 
       - name: Import GPG signing key
         env:
@@ -45,32 +46,111 @@ jobs:
             --passphrase-fd 0 --local-user "$KEYID" \
             --sign -o /tmp/test.txt.sig /tmp/test.txt
 
-      - name: Build repository with reprepro
+      # Every published release of every listed repository, checked against the
+      # SHA-256 digest GitHub records for the asset.
+      - name: Download release packages
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          shopt -s nullglob
-          debs=(incoming/*.deb)
-          if [ ${#debs[@]} -eq 0 ]; then
-            echo "Aucun .deb dans incoming/, publication d'un dépôt vide."
-            reprepro export stable
-          else
-            for deb in "${debs[@]}"; do
-              reprepro includedeb stable "$deb"
-            done
-          fi
+          mkdir -p releases
+          grep -v -E '^[[:space:]]*(#|$)' github-releases.txt | while read -r repo; do
+            echo "::group::${repo}"
+            gh api --paginate "repos/${repo}/releases" \
+              --jq '.[] | select(.draft == false and .prerelease == false) | .assets[]
+                    | select(.name | endswith(".deb"))
+                    | [.name, .browser_download_url, (.digest // "")] | @tsv' \
+            | while IFS=$'\t' read -r name url digest; do
+                echo "${name}"
+                curl -fsSL --retry 3 -o "releases/${name}" "${url}"
+                if [ -n "${digest}" ]; then
+                  echo "${digest#sha256:}  releases/${name}" | sha256sum --check --quiet -
+                else
+                  echo "::warning::No digest published for ${name}, checksum not verified"
+                fi
+              done
+            echo "::endgroup::"
+          done
 
-      - name: Export public key and assemble site
-        run: |
-          mkdir -p _site
-          cp -r dists _site/dists
-          cp -r pool _site/pool 2>/dev/null || mkdir -p _site/pool
-          gpg --export --armor \
-            76635263+f4fez@users.noreply.github.com > _site/pubkey.gpg
+      # Every version is kept, so a previous one stays installable.
+      - name: Build and sign the repository
+        env:
+          SIGNING_KEY: D68497C46BD339F9E21370F162D86CF2BB91C73C
+        run: scripts/build-repo.sh _site
+
+      - name: Upload site for the install test
+        uses: actions/upload-artifact@v4
+        with:
+          name: apt-site
+          path: _site
+          if-no-files-found: error
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
           path: _site
 
+  # Install every published package from the freshly built repository, on the
+  # oldest distribution the packages target, before anything is deployed.
+  install-test:
+    needs: build
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        architecture: [amd64, arm64]
+    steps:
+      - name: Download site
+        uses: actions/download-artifact@v4
+        with:
+          name: apt-site
+          path: site
+
+      - name: Set up QEMU
+        if: matrix.architecture != 'amd64'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Install the packages in Debian bookworm
+        env:
+          ARCHITECTURE: ${{ matrix.architecture }}
+        run: |
+          packages_file="site/dists/stable/main/binary-${ARCHITECTURE}/Packages"
+          if [ ! -s "${packages_file}" ]; then
+            echo "No ${ARCHITECTURE} package published, nothing to test."
+            exit 0
+          fi
+          docker run --rm --platform "linux/${ARCHITECTURE}" \
+            --volume "${PWD}/site:/repo:ro" debian:bookworm sh -euc '
+              mkdir -p /etc/apt/keyrings
+              cp /repo/pubkey.gpg /etc/apt/keyrings/f4fez-apt-repo.asc
+              echo "deb [signed-by=/etc/apt/keyrings/f4fez-apt-repo.asc] file:/repo stable main" \
+                > /etc/apt/sources.list.d/f4fez-apt-repo.list
+              apt-get update -qq
+              packages=$(sed -n "s/^Package: //p" /repo/dists/stable/main/binary-$(dpkg --print-architecture)/Packages | sort -u)
+              echo "Installing: ${packages}"
+              DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ${packages} >/dev/null
+              status=0
+              for package in ${packages}; do
+                echo "${package} $(dpkg-query -W -f="\${Version}" "${package}")"
+                for binary in $(dpkg -L "${package}" | grep -E "^/usr/s?bin/."); do
+                  if ldd "${binary}" 2>&1 | grep "not found"; then
+                    echo "${binary} cannot run on this distribution" >&2
+                    status=1
+                  fi
+                done
+              done
+              exit ${status}
+            '
+
+  deploy:
+    needs: [build, install-test]
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
